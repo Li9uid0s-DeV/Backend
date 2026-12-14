@@ -1,0 +1,6 @@
+{
+  "name": "GlassiumOS Backend",
+  "description": "Ultra-lightweight, 512MB-safe Express proxy and health check backend server for GlassiumOS on Render.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

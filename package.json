@@ -1,0 +1,27 @@
+{
+  "name": "glassiumos-backend",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Ultra-lightweight GlassiumOS backend server optimized for Render 512MB free tier",
+  "type": "module",
+  "main": "dist/server.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "dev": "tsx src/server.ts",
+    "build": "tsc",
+    "start": "node --max-old-space-size=320 dist/server.js",
+    "clean": "rm -rf dist",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "express": "^4.21.2",
+    "typescript": "^7.0.2"
+  },
+  "devDependencies": {
+    "tsx": "^4.21.0"
+  }
+}
