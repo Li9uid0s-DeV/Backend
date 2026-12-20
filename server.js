@@ -10,9 +10,11 @@
 
 import express from 'express';
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import { Readable } from 'node:stream';
+import { WebSocketServer, WebSocket } from 'ws';
 import { createBareServer } from '@tomphttp/bare-server-node';
 import { GoogleGenAI } from '@google/genai';
 
@@ -268,6 +270,7 @@ app.get(['/', '/health', '/api/health', '/healthz', '/api/wisp-info'], (req, res
       proxy: '/proxy?url=',
       wisp: '/wisp/',
       bare: '/bare/',
+      connect: '/ws/connect',
     },
     memoryMB: {
       rss: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
@@ -275,9 +278,11 @@ app.get(['/', '/health', '/api/health', '/healthz', '/api/wisp-info'], (req, res
     },
     wispEndpoint: `${proto}://${host}/wisp/`,
     bareEndpoint: `${getServerOrigin(req)}/bare/`,
+    connectEndpoint: `${proto}://${host}/ws/connect`,
     capabilities: [
       'wisp',
       'bare',
+      'connect',
       'ultraviolet',
       'scramjet',
       'music',
@@ -2622,7 +2627,414 @@ app.get('/api/bing-image', async (req, res) => {
 });
 
 // ============================================================================
-// 7. Express + Bare (/bare/) + Wisp (/wisp/) 統合HTTPサーバー起動
+// 7. Glassium Connect — マルチデバイス同期・リモート再生 WebSocket サーバー (/ws/connect)
+// ============================================================================
+const CONNECT_TIMEOUT_MS = 60_000;
+const CONNECT_SWEEP_INTERVAL_MS = 15_000;
+const CONNECT_MAX_PAYLOAD_BYTES = 128 * 1024;
+const CONNECT_MAX_DEVICES_PER_ROOM = 50;
+const CONNECT_MAX_QUEUE_ITEMS = 200;
+const ALLOWED_DEVICE_TYPES = new Set(['desktop', 'chromebook', 'mobile', 'tablet']);
+const ALLOWED_REMOTE_COMMANDS = new Set(['play', 'pause', 'next', 'prev', 'seek', 'volume']);
+
+/** @type {Map<string, Map<string, { ws: WebSocket, deviceId: string, deviceName: string, deviceType: string, connectionType: 'account' | 'lan', roomId: string, isPlaying: boolean, currentTrack: object | null, lastSeen: number }>>} */
+const connectRooms = new Map();
+/** @type {WeakMap<WebSocket, { ipHash: string, roomId: string | null, deviceId: string | null, lastSeen: number }>} */
+const connectSocketMeta = new WeakMap();
+
+const connectWss = new WebSocketServer({
+  noServer: true,
+  maxPayload: CONNECT_MAX_PAYLOAD_BYTES,
+});
+
+function extractClientIp(req) {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim() !== '') {
+    return xff.split(',')[0].trim();
+  }
+  if (Array.isArray(xff) && xff.length > 0 && xff[0]) {
+    return String(xff[0]).split(',')[0].trim();
+  }
+  const realIp = req.headers['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim() !== '') {
+    return realIp.trim();
+  }
+  return req.socket?.remoteAddress || '0.0.0.0';
+}
+
+function hashClientIp(ip) {
+  const normalized = String(ip || '0.0.0.0').replace(/^::ffff:/i, '').trim();
+  return createHash('sha256').update(normalized).digest('hex');
+}
+
+function sanitizeShortString(value, maxLen, fallback = '') {
+  if (typeof value !== 'string') return fallback;
+  const cleaned = value.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  return cleaned ? cleaned.slice(0, maxLen) : fallback;
+}
+
+function sanitizeTrackPayload(track) {
+  if (!track || typeof track !== 'object' || Array.isArray(track)) return null;
+  const clean = {};
+  for (const [k, v] of Object.entries(track)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (typeof v === 'string') {
+      clean[k] = v.slice(0, 1024);
+    } else if (typeof v === 'number' && Number.isFinite(v)) {
+      clean[k] = v;
+    } else if (typeof v === 'boolean' || v === null) {
+      clean[k] = v;
+    }
+  }
+  return Object.keys(clean).length > 0 ? clean : null;
+}
+
+function sanitizeQueuePayload(queue) {
+  if (!Array.isArray(queue)) return [];
+  const out = [];
+  for (const item of queue.slice(0, CONNECT_MAX_QUEUE_ITEMS)) {
+    const clean = sanitizeTrackPayload(item);
+    if (clean) out.push(clean);
+  }
+  return out;
+}
+
+function safeWsSend(ws, payload) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  try {
+    ws.send(typeof payload === 'string' ? payload : JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function broadcastConnectRoom(roomId) {
+  const room = connectRooms.get(roomId);
+  if (!room) return;
+  const roomMode = roomId.startsWith('account_') ? 'account' : 'lan';
+  const devices = [];
+  for (const entry of room.values()) {
+    if (entry.ws.readyState === WebSocket.OPEN) {
+      devices.push({
+        deviceId: entry.deviceId,
+        deviceName: entry.deviceName,
+        deviceType: entry.deviceType,
+        connectionType: entry.connectionType,
+        isPlaying: Boolean(entry.isPlaying),
+        currentTrack: entry.currentTrack,
+        lastSeen: entry.lastSeen,
+      });
+    }
+  }
+  const serialized = JSON.stringify({
+    type: 'devices_update',
+    roomMode,
+    devices,
+  });
+  for (const entry of room.values()) {
+    safeWsSend(entry.ws, serialized);
+  }
+}
+
+function removeConnectDevice(ws) {
+  const meta = connectSocketMeta.get(ws);
+  if (!meta || !meta.roomId || !meta.deviceId) return;
+  const { roomId, deviceId } = meta;
+  meta.roomId = null;
+  meta.deviceId = null;
+
+  const room = connectRooms.get(roomId);
+  if (!room) return;
+  const existing = room.get(deviceId);
+  if (existing && existing.ws === ws) {
+    room.delete(deviceId);
+    if (room.size === 0) {
+      connectRooms.delete(roomId);
+    } else {
+      broadcastConnectRoom(roomId);
+    }
+  }
+}
+
+function handleConnectRegister(ws, meta, msg) {
+  const deviceId = sanitizeShortString(msg.deviceId, 128);
+  if (!deviceId) {
+    safeWsSend(ws, { type: 'error', code: 'INVALID_DEVICE_ID', message: 'deviceId is required' });
+    return;
+  }
+
+  const deviceName = sanitizeShortString(msg.deviceName, 64, 'Glassium Device');
+  const rawType = sanitizeShortString(msg.deviceType, 24, 'desktop').toLowerCase();
+  const deviceType = ALLOWED_DEVICE_TYPES.has(rawType) ? rawType : 'desktop';
+  const uid = typeof msg.uid === 'string' ? sanitizeShortString(msg.uid, 128) : '';
+
+  const connectionType = uid ? 'account' : 'lan';
+  const targetRoomId = uid ? `account_${uid}` : `lan_${meta.ipHash}`;
+  const now = Date.now();
+  meta.lastSeen = now;
+
+  // 旧ルームまたは旧デバイスIDからの移動・切替をクリーンアップ
+  if (meta.roomId && (meta.roomId !== targetRoomId || meta.deviceId !== deviceId)) {
+    removeConnectDevice(ws);
+  }
+
+  let room = connectRooms.get(targetRoomId);
+  if (!room) {
+    room = new Map();
+    connectRooms.set(targetRoomId, room);
+  }
+
+  const previous = room.get(deviceId);
+  if (!previous && room.size >= CONNECT_MAX_DEVICES_PER_ROOM) {
+    safeWsSend(ws, { type: 'error', code: 'ROOM_FULL', message: 'Room device limit reached' });
+    return;
+  }
+
+  // 同一 deviceId の再接続レース対策（古いソケットを閉じる）
+  if (previous && previous.ws !== ws) {
+    const oldMeta = connectSocketMeta.get(previous.ws);
+    if (oldMeta) {
+      oldMeta.roomId = null;
+      oldMeta.deviceId = null;
+    }
+    try {
+      previous.ws.close(4001, 'Replaced by newer session');
+    } catch {
+      // ignore
+    }
+  }
+
+  const isPlaying = typeof msg.isPlaying === 'boolean' ? msg.isPlaying : Boolean(previous?.isPlaying);
+  const currentTrack =
+    msg.currentTrack === null
+      ? null
+      : msg.currentTrack !== undefined
+        ? sanitizeTrackPayload(msg.currentTrack)
+        : (previous?.currentTrack ?? null);
+
+  room.set(deviceId, {
+    ws,
+    deviceId,
+    deviceName,
+    deviceType,
+    connectionType,
+    roomId: targetRoomId,
+    isPlaying,
+    currentTrack,
+    lastSeen: now,
+  });
+
+  meta.roomId = targetRoomId;
+  meta.deviceId = deviceId;
+
+  broadcastConnectRoom(targetRoomId);
+}
+
+function handleConnectStateUpdate(ws, meta, msg) {
+  if (!meta.roomId || !meta.deviceId) return;
+  const room = connectRooms.get(meta.roomId);
+  const entry = room?.get(meta.deviceId);
+  if (!entry || entry.ws !== ws) return;
+
+  const now = Date.now();
+  meta.lastSeen = now;
+  entry.lastSeen = now;
+
+  if (typeof msg.deviceName === 'string') {
+    entry.deviceName = sanitizeShortString(msg.deviceName, 64, entry.deviceName);
+  }
+  if (typeof msg.deviceType === 'string') {
+    const rawType = sanitizeShortString(msg.deviceType, 24).toLowerCase();
+    if (ALLOWED_DEVICE_TYPES.has(rawType)) entry.deviceType = rawType;
+  }
+  if (typeof msg.isPlaying === 'boolean') {
+    entry.isPlaying = msg.isPlaying;
+  }
+  if (msg.currentTrack !== undefined) {
+    entry.currentTrack = msg.currentTrack === null ? null : sanitizeTrackPayload(msg.currentTrack);
+  }
+
+  broadcastConnectRoom(meta.roomId);
+}
+
+function handleConnectTransferPlayback(ws, meta, msg) {
+  if (!meta.roomId || !meta.deviceId) {
+    safeWsSend(ws, { type: 'error', code: 'NOT_REGISTERED', message: 'Register device first' });
+    return;
+  }
+  const targetDeviceId = sanitizeShortString(msg.targetDeviceId, 128);
+  if (!targetDeviceId) {
+    safeWsSend(ws, { type: 'error', code: 'INVALID_TARGET', message: 'targetDeviceId is required' });
+    return;
+  }
+
+  const room = connectRooms.get(meta.roomId);
+  const target = room?.get(targetDeviceId);
+  if (!target || target.ws.readyState !== WebSocket.OPEN) {
+    safeWsSend(ws, {
+      type: 'error',
+      code: 'TARGET_OFFLINE',
+      targetDeviceId,
+      message: 'Target device is not connected in your room',
+    });
+    return;
+  }
+
+  const currentTime =
+    typeof msg.currentTime === 'number' && Number.isFinite(msg.currentTime) && msg.currentTime >= 0
+      ? msg.currentTime
+      : 0;
+
+  safeWsSend(target.ws, {
+    type: 'transfer_playback',
+    fromDeviceId: meta.deviceId,
+    targetDeviceId,
+    track: sanitizeTrackPayload(msg.track),
+    currentTime,
+    isPlaying: Boolean(msg.isPlaying),
+    queue: sanitizeQueuePayload(msg.queue),
+  });
+}
+
+function handleConnectRemoteCommand(ws, meta, msg) {
+  if (!meta.roomId || !meta.deviceId) {
+    safeWsSend(ws, { type: 'error', code: 'NOT_REGISTERED', message: 'Register device first' });
+    return;
+  }
+  const targetDeviceId = sanitizeShortString(msg.targetDeviceId, 128);
+  const command = sanitizeShortString(msg.command, 24).toLowerCase();
+  if (!targetDeviceId || !ALLOWED_REMOTE_COMMANDS.has(command)) {
+    safeWsSend(ws, {
+      type: 'error',
+      code: 'INVALID_COMMAND',
+      message: 'Valid targetDeviceId and command (play|pause|next|prev|seek|volume) are required',
+    });
+    return;
+  }
+
+  const room = connectRooms.get(meta.roomId);
+  const target = room?.get(targetDeviceId);
+  if (!target || target.ws.readyState !== WebSocket.OPEN) {
+    safeWsSend(ws, {
+      type: 'error',
+      code: 'TARGET_OFFLINE',
+      targetDeviceId,
+      message: 'Target device is not connected in your room',
+    });
+    return;
+  }
+
+  const value =
+    typeof msg.value === 'number' && Number.isFinite(msg.value) ? msg.value : 0;
+
+  safeWsSend(target.ws, {
+    type: 'remote_command',
+    fromDeviceId: meta.deviceId,
+    targetDeviceId,
+    command,
+    value,
+  });
+}
+
+connectWss.on('connection', (ws, req) => {
+  const ipHash = hashClientIp(extractClientIp(req));
+  const meta = {
+    ipHash,
+    roomId: null,
+    deviceId: null,
+    lastSeen: Date.now(),
+  };
+  connectSocketMeta.set(ws, meta);
+
+  ws.on('pong', () => {
+    const now = Date.now();
+    meta.lastSeen = now;
+    if (meta.roomId && meta.deviceId) {
+      const entry = connectRooms.get(meta.roomId)?.get(meta.deviceId);
+      if (entry && entry.ws === ws) entry.lastSeen = now;
+    }
+  });
+
+  ws.on('message', (rawData) => {
+    const now = Date.now();
+    meta.lastSeen = now;
+    if (meta.roomId && meta.deviceId) {
+      const entry = connectRooms.get(meta.roomId)?.get(meta.deviceId);
+      if (entry && entry.ws === ws) entry.lastSeen = now;
+    }
+
+    let msg;
+    try {
+      const text = typeof rawData === 'string' ? rawData : rawData.toString('utf8');
+      msg = JSON.parse(text);
+    } catch {
+      safeWsSend(ws, { type: 'error', code: 'INVALID_JSON', message: 'Invalid JSON payload' });
+      return;
+    }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+
+    switch (msg.type) {
+      case 'register':
+        handleConnectRegister(ws, meta, msg);
+        break;
+      case 'update_state':
+      case 'state_update':
+      case 'status_update':
+      case 'presence_update':
+        handleConnectStateUpdate(ws, meta, msg);
+        break;
+      case 'transfer_playback':
+        handleConnectTransferPlayback(ws, meta, msg);
+        break;
+      case 'remote_command':
+        handleConnectRemoteCommand(ws, meta, msg);
+        break;
+      case 'ping':
+      case 'heartbeat':
+        safeWsSend(ws, { type: 'pong', timestamp: now });
+        break;
+      default:
+        break;
+    }
+  });
+
+  ws.on('close', () => {
+    removeConnectDevice(ws);
+  });
+
+  ws.on('error', () => {
+    removeConnectDevice(ws);
+  });
+});
+
+// 60秒無応答のゴースト端末を自動駆除し、ルーム内へ再配信
+const connectSweepTimer = setInterval(() => {
+  const now = Date.now();
+  for (const ws of connectWss.clients) {
+    const meta = connectSocketMeta.get(ws);
+    if (!meta || now - meta.lastSeen > CONNECT_TIMEOUT_MS) {
+      removeConnectDevice(ws);
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+      continue;
+    }
+    if (ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.ping();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}, CONNECT_SWEEP_INTERVAL_MS);
+connectSweepTimer.unref();
+
+// ============================================================================
+// 8. Express + Bare (/bare/) + Wisp (/wisp/) + Glassium Connect (/ws/connect) 統合HTTPサーバー起動
 // ============================================================================
 const server = createServer();
 server.keepAliveTimeout = 65000;
@@ -2648,9 +3060,29 @@ server.on('request', (req, res) => {
 
 server.on('upgrade', (req, socket, head) => {
   try {
+    let pathname = '';
+    try {
+      pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    } catch {
+      pathname = String(req.url || '').split('?')[0];
+    }
+
     if (bare.shouldRoute(req)) {
       bare.routeUpgrade(req, socket, head);
-    } else if (wisp && req.url && (req.url.startsWith('/wisp/') || req.url === '/wisp' || req.url.startsWith('/api/wisp'))) {
+    } else if (
+      pathname === '/ws/connect' ||
+      pathname === '/ws/connect/' ||
+      pathname === '/api/ws/connect'
+    ) {
+      socket.setTimeout(0);
+      connectWss.handleUpgrade(req, socket, head, (ws) => {
+        connectWss.emit('connection', ws, req);
+      });
+    } else if (
+      wisp &&
+      req.url &&
+      (req.url.startsWith('/wisp/') || req.url === '/wisp' || req.url.startsWith('/api/wisp'))
+    ) {
       wisp.routeRequest(req, socket, head);
     } else {
       socket.end();
@@ -2662,6 +3094,15 @@ server.on('upgrade', (req, socket, head) => {
 
 const shutdown = (signal) => {
   console.log(`[GlassiumOS] Received ${signal}, shutting down gracefully...`);
+  clearInterval(connectSweepTimer);
+  for (const ws of connectWss.clients) {
+    try {
+      ws.close(1001, 'Server shutting down');
+    } catch {
+      // ignore
+    }
+  }
+  connectWss.close();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 5000).unref();
 };
@@ -2677,5 +3118,5 @@ process.on('unhandledRejection', (reason) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`GlassiumOS Backend listening on 0.0.0.0:${PORT} (Wisp=${Boolean(wisp)})`);
+  console.log(`GlassiumOS Backend listening on 0.0.0.0:${PORT} (Wisp=${Boolean(wisp)}, Connect=/ws/connect)`);
 });
