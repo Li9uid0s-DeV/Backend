@@ -10,13 +10,28 @@
 
 import express from 'express';
 import { createServer } from 'node:http';
-import { createHash } from 'node:crypto';
-import dns from 'node:dns/promises';
-import net from 'node:net';
-import { Readable } from 'node:stream';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createBareServer } from '@tomphttp/bare-server-node';
 import { GoogleGenAI } from '@google/genai';
+import {
+  MAX_HTML_BYTES,
+  BROWSER_UA,
+  BLOCKED_UPSTREAM_HEADERS,
+  isOriginAllowed,
+  applyCorsAndFrameHeaders,
+  corsMiddleware,
+  escapeHtml,
+  stripHtmlFrameBlockers,
+  validatePublicTargetUrl,
+  fetchWithSafeRedirects,
+  readBoundedText,
+  streamUpstreamBody,
+  extractClientIp,
+  hashClientIp,
+} from './lib/security.js';
+import { verifyFirebaseIdToken, isFirebaseAuthConfigured } from './lib/firebaseAuth.js';
+import { registerExtraRoutes } from './lib/extraRoutes.js';
+import { registerAiFallbackRoutes } from './lib/aiFallback.js';
 
 let wisp = null;
 try {
@@ -32,69 +47,12 @@ app.set('etag', false);
 app.set('trust proxy', 1);
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
-const MAX_HTML_BYTES = 2 * 1024 * 1024; // 2MB cap to stay well within 512MB RAM
-const MAX_REDIRECTS = 5;
 const bare = createBareServer('/bare/');
 
-const BROWSER_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
-
-const BLOCKED_UPSTREAM_HEADERS = new Set([
-  'x-frame-options',
-  'content-security-policy',
-  'content-security-policy-report-only',
-  'x-content-security-policy',
-  'x-webkit-csp',
-  'cross-origin-embedder-policy',
-  'cross-origin-opener-policy',
-  'cross-origin-resource-policy',
-  'permissions-policy',
-  'set-cookie',
-  'set-cookie2',
-  'transfer-encoding',
-  'connection',
-  'keep-alive',
-  'content-encoding',
-]);
-
 // ============================================================================
-// 1. CORS, Frame-Unblocking (XFO/CSP Removal), WASM & URL Safety Helpers
+// 1. CORS Allowlist, Frame-Unblocking & Body Parsing Middleware
 // ============================================================================
-function applyCorsAndFrameHeaders(req, res) {
-  const origin = req.headers.origin;
-  const requestedHeaders = req.headers['access-control-request-headers'];
-  res.setHeader('Vary', 'Origin, Access-Control-Request-Headers, Access-Control-Request-Method');
-  res.setHeader('Access-Control-Allow-Origin', origin || '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    requestedHeaders || 'Content-Type, Authorization, Range, X-Requested-With, Accept, Origin'
-  );
-  res.setHeader(
-    'Access-Control-Expose-Headers',
-    'Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Final-Url, X-Audio-Preview, X-Audio-Bitrate'
-  );
-  if (origin) {
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
-  }
-  res.setHeader('Access-Control-Max-Age', '86400');
-  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-  res.removeHeader('X-Frame-Options');
-  res.removeHeader('Content-Security-Policy');
-  res.removeHeader('Content-Security-Policy-Report-Only');
-}
-
-app.use((req, res, next) => {
-  applyCorsAndFrameHeaders(req, res);
-  if (req.path && req.path.toLowerCase().endsWith('.wasm')) {
-    res.setHeader('Content-Type', 'application/wasm');
-  }
-  if (req.method === 'OPTIONS') {
-    return res.sendStatus(204);
-  }
-  next();
-});
-
+app.use(corsMiddleware);
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
@@ -104,154 +62,6 @@ function getServerOrigin(req) {
     .trim();
   const host = req.headers.host || `localhost:${PORT}`;
   return `${proto}://${host}`;
-}
-
-function escapeHtml(value) {
-  return String(value || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function stripHtmlFrameBlockers(html) {
-  return String(html || '')
-    .replace(/<meta[^>]*http-equiv=["']?Content-Security-Policy(?:-Report-Only)?["']?[^>]*>/gi, '')
-    .replace(/<meta[^>]*http-equiv=["']?X-Frame-Options["']?[^>]*>/gi, '')
-    .replace(/\sintegrity=["'][^"']*["']/gi, '')
-    .replace(/\scrossorigin(?:\s*=\s*["'][^"']*["'])?/gi, '');
-}
-
-function isPrivateOrBlockedIPv4(ip) {
-  const parts = ip.split('.').map((n) => Number.parseInt(n, 10));
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true;
-  if (a === 198 && (b === 18 || b === 19)) return true;
-  return false;
-}
-
-function isPrivateOrBlockedIP(ip) {
-  const normalized = String(ip || '').trim().toLowerCase();
-  const version = net.isIP(normalized);
-  if (version === 4) return isPrivateOrBlockedIPv4(normalized);
-  if (version === 6) {
-    if (normalized === '::' || normalized === '::1') return true;
-    if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true;
-    if (/^fe[89ab]/.test(normalized) || normalized.startsWith('ff')) return true;
-    if (normalized.startsWith('::ffff:')) {
-      const mapped = normalized.slice(7);
-      return net.isIPv4(mapped) ? isPrivateOrBlockedIPv4(mapped) : true;
-    }
-    return false;
-  }
-  return true;
-}
-
-async function validatePublicTargetUrl(rawInput) {
-  const trimmed = String(rawInput || '').trim();
-  if (!trimmed || trimmed.length > 4096) throw new Error('Invalid target URL');
-  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
-  const parsed = new URL(withScheme);
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Only http and https URLs are allowed');
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('Credentials in URL are not allowed');
-  }
-  const hostname = parsed.hostname.toLowerCase();
-  if (
-    !hostname ||
-    hostname === 'localhost' ||
-    hostname.endsWith('.localhost') ||
-    hostname.endsWith('.local') ||
-    hostname.endsWith('.internal') ||
-    hostname === 'metadata.google.internal'
-  ) {
-    throw new Error('Local or internal hostnames are blocked');
-  }
-  if (net.isIP(hostname)) {
-    if (isPrivateOrBlockedIP(hostname)) throw new Error('Private or loopback IP addresses are blocked');
-    return parsed;
-  }
-  const records = await dns.lookup(hostname, { all: true, verbatim: true });
-  if (!records || records.length === 0) throw new Error('DNS resolution failed');
-  for (const record of records) {
-    if (isPrivateOrBlockedIP(record.address)) {
-      throw new Error('Resolved IP address is private or blocked');
-    }
-  }
-  return parsed;
-}
-
-async function fetchWithSafeRedirects(initialUrl, options, signal) {
-  let currentUrl = initialUrl;
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const response = await fetch(currentUrl.toString(), {
-      ...options,
-      redirect: 'manual',
-      signal,
-    });
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get('location');
-      await response.body?.cancel().catch(() => {});
-      if (!location) return { response, finalUrl: currentUrl };
-      if (hop === MAX_REDIRECTS) throw new Error('Too many redirects');
-      currentUrl = await validatePublicTargetUrl(new URL(location, currentUrl).toString());
-      continue;
-    }
-    return { response, finalUrl: currentUrl };
-  }
-  throw new Error('Redirect limit exceeded');
-}
-
-async function readBoundedText(body, maxBytes = MAX_HTML_BYTES) {
-  const reader = body.getReader();
-  const chunks = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      if (total + value.byteLength > maxBytes) {
-        const remaining = maxBytes - total;
-        if (remaining > 0) chunks.push(Buffer.from(value.subarray(0, remaining)));
-        await reader.cancel().catch(() => {});
-        break;
-      }
-      chunks.push(Buffer.from(value));
-      total += value.byteLength;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks).toString('utf8');
-}
-
-function streamUpstreamBody(upstream, req, res, controller) {
-  if (!upstream.body) {
-    res.end();
-    return;
-  }
-  const nodeStream = Readable.fromWeb(upstream.body);
-  const cleanup = () => {
-    if (controller) controller.abort();
-    if (!nodeStream.destroyed) nodeStream.destroy();
-  };
-  req.on('close', cleanup);
-  res.on('close', cleanup);
-  nodeStream.on('error', () => {
-    if (!res.headersSent) res.status(502).end();
-    else if (!res.destroyed) res.destroy();
-  });
-  nodeStream.pipe(res);
 }
 
 // 動作確認＆スリープ解除＆ヘルスチェック用エンドポイント
@@ -291,8 +101,13 @@ app.get(['/', '/health', '/api/health', '/healthz', '/api/wisp-info'], (req, res
       'soundcloud',
       'roblox-wasm',
       'entertainment',
+      'weather',
+      'genui',
       'ai',
+      'g4f',
+      'openrouter',
     ],
+    connectAuthConfigured: isFirebaseAuthConfigured(),
     timestamp: Date.now(),
   });
 });
@@ -1301,13 +1116,18 @@ app.get('/api/music/play', async (req, res) => {
   req.on('close', onClose);
 
   try {
+    const validatedStreamUrl = await validatePublicTargetUrl(streamUrl);
     const headers = { 'User-Agent': BROWSER_UA };
     if (streamUrl.includes('126.net') || streamUrl.includes('163.com')) {
       headers.Referer = 'https://music.163.com/';
       headers['X-Real-IP'] = '118.88.88.88';
     }
     if (req.headers.range) headers.Range = String(req.headers.range);
-    const upstream = await fetch(streamUrl, { headers, redirect: 'follow', signal: controller.signal });
+    const { response: upstream } = await fetchWithSafeRedirects(
+      validatedStreamUrl,
+      { headers },
+      controller.signal
+    );
     clearTimeout(timer);
     req.off('close', onClose);
     applyCorsAndFrameHeaders(req, res);
@@ -1324,7 +1144,7 @@ app.get('/api/music/play', async (req, res) => {
   } catch {
     clearTimeout(timer);
     req.off('close', onClose);
-    if (!res.headersSent) res.redirect(302, streamUrl);
+    if (!res.headersSent) res.status(502).json({ ok: false, error: 'Failed to proxy audio stream' });
   }
 });
 
@@ -2208,22 +2028,28 @@ app.get(['/api/entertainment/search', '/api/entertainment/mapple/movies', '/api/
 // 6. Gemini AI Chat, Game Generator, Catalog, Drive & Bing Wallpapers
 // ============================================================================
 app.all('/api/ai/chat', async (req, res) => {
-  const messages = req.body?.messages || [];
+  const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
   const lastMsg = messages[messages.length - 1]?.content || req.query.q || 'こんにちは';
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
 
-  if (apiKey && apiKey.trim() !== '') {
+  if (apiKey) {
     try {
       const ai = new GoogleGenAI({
         apiKey,
         httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
       });
-      const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: String(lastMsg),
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: String(lastMsg).slice(0, 8000),
+        store: false,
       });
-      if (response.text) {
-        res.json({ reply: response.text, model: 'gemini-2.5-flash', isFallback: false });
+      if (interaction.output_text) {
+        res.json({
+          reply: interaction.output_text,
+          model: 'gemini-helium',
+          configured: true,
+          isFallback: false,
+        });
         return;
       }
     } catch {
@@ -2231,8 +2057,11 @@ app.all('/api/ai/chat', async (req, res) => {
     }
   }
   res.json({
-    reply: `GlassiumOS 5 Backend Server より応答: 「${String(lastMsg).slice(0, 80)}」を受け付けました。`,
+    reply: apiKey
+      ? '現在 Gemini AI への接続が不安定なためフォールバック応答を返しています。'
+      : 'GEMINI_API_KEY が未設定のためフォールバック応答を返しています。',
     model: 'glassium-backend-engine',
+    configured: Boolean(apiKey),
     isFallback: true,
   });
 });
@@ -2627,11 +2456,26 @@ app.get('/api/bing-image', async (req, res) => {
 });
 
 // ============================================================================
+// 6b. Step 2 (12 Missing Endpoints), Step 5 (g4f), Step 6 (OpenRouter) & JSON 404
+// ============================================================================
+registerExtraRoutes(app, { resolveStreamInfo, getServerOrigin });
+registerAiFallbackRoutes(app);
+
+// Unknown /api/* routes return consistent JSON 404 (Step 1)
+app.use('/api', (req, res) => {
+  res.status(404).json({
+    ok: false,
+    error: 'API endpoint not found',
+    path: req.originalUrl,
+  });
+});
+
+// ============================================================================
 // 7. Glassium Connect — マルチデバイス同期・リモート再生 WebSocket サーバー (/ws/connect)
 // ============================================================================
 const CONNECT_TIMEOUT_MS = 60_000;
 const CONNECT_SWEEP_INTERVAL_MS = 15_000;
-const CONNECT_MAX_PAYLOAD_BYTES = 128 * 1024;
+const CONNECT_MAX_PAYLOAD_BYTES = 64 * 1024; // 64KB cap (Step 3)
 const CONNECT_MAX_DEVICES_PER_ROOM = 50;
 const CONNECT_MAX_QUEUE_ITEMS = 200;
 const ALLOWED_DEVICE_TYPES = new Set(['desktop', 'chromebook', 'mobile', 'tablet']);
@@ -2639,33 +2483,13 @@ const ALLOWED_REMOTE_COMMANDS = new Set(['play', 'pause', 'next', 'prev', 'seek'
 
 /** @type {Map<string, Map<string, { ws: WebSocket, deviceId: string, deviceName: string, deviceType: string, connectionType: 'account' | 'lan', roomId: string, isPlaying: boolean, currentTrack: object | null, lastSeen: number }>>} */
 const connectRooms = new Map();
-/** @type {WeakMap<WebSocket, { ipHash: string, roomId: string | null, deviceId: string | null, lastSeen: number }>} */
+/** @type {WeakMap<WebSocket, { ipHash: string, headerToken: string, roomId: string | null, deviceId: string | null, verifiedUid: string | null, lastSeen: number }>} */
 const connectSocketMeta = new WeakMap();
 
 const connectWss = new WebSocketServer({
   noServer: true,
   maxPayload: CONNECT_MAX_PAYLOAD_BYTES,
 });
-
-function extractClientIp(req) {
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim() !== '') {
-    return xff.split(',')[0].trim();
-  }
-  if (Array.isArray(xff) && xff.length > 0 && xff[0]) {
-    return String(xff[0]).split(',')[0].trim();
-  }
-  const realIp = req.headers['x-real-ip'];
-  if (typeof realIp === 'string' && realIp.trim() !== '') {
-    return realIp.trim();
-  }
-  return req.socket?.remoteAddress || '0.0.0.0';
-}
-
-function hashClientIp(ip) {
-  const normalized = String(ip || '0.0.0.0').replace(/^::ffff:/i, '').trim();
-  return createHash('sha256').update(normalized).digest('hex');
-}
 
 function sanitizeShortString(value, maxLen, fallback = '') {
   if (typeof value !== 'string') return fallback;
@@ -2757,7 +2581,7 @@ function removeConnectDevice(ws) {
   }
 }
 
-function handleConnectRegister(ws, meta, msg) {
+async function handleConnectRegister(ws, meta, msg) {
   const deviceId = sanitizeShortString(msg.deviceId, 128);
   if (!deviceId) {
     safeWsSend(ws, { type: 'error', code: 'INVALID_DEVICE_ID', message: 'deviceId is required' });
@@ -2767,10 +2591,32 @@ function handleConnectRegister(ws, meta, msg) {
   const deviceName = sanitizeShortString(msg.deviceName, 64, 'Glassium Device');
   const rawType = sanitizeShortString(msg.deviceType, 24, 'desktop').toLowerCase();
   const deviceType = ALLOWED_DEVICE_TYPES.has(rawType) ? rawType : 'desktop';
-  const uid = typeof msg.uid === 'string' ? sanitizeShortString(msg.uid, 128) : '';
 
-  const connectionType = uid ? 'account' : 'lan';
-  const targetRoomId = uid ? `account_${uid}` : `lan_${meta.ipHash}`;
+  // Step 3: Verify Firebase ID token via Firebase Admin SDK before granting account_<uid> access.
+  // Never trust self-reported `msg.uid` alone; unauthenticated/invalid tokens fall back cleanly to `lan_<ipHash>`.
+  const rawToken =
+    typeof msg.idToken === 'string' && msg.idToken.trim()
+      ? msg.idToken.trim()
+      : typeof msg.token === 'string' && msg.token.trim()
+        ? msg.token.trim()
+        : typeof msg.firebaseToken === 'string' && msg.firebaseToken.trim()
+          ? msg.firebaseToken.trim()
+          : meta.headerToken || '';
+
+  let verifiedUid = null;
+  if (rawToken) {
+    const verification = await verifyFirebaseIdToken(rawToken);
+    if (verification.ok && verification.uid) {
+      verifiedUid = verification.uid;
+    }
+  }
+
+  // Socket may have closed while token verification was in flight
+  if (ws.readyState !== WebSocket.OPEN) return;
+
+  meta.verifiedUid = verifiedUid;
+  const connectionType = verifiedUid ? 'account' : 'lan';
+  const targetRoomId = verifiedUid ? `account_${verifiedUid}` : `lan_${meta.ipHash}`;
   const now = Date.now();
   meta.lastSeen = now;
 
@@ -2939,10 +2785,16 @@ function handleConnectRemoteCommand(ws, meta, msg) {
 
 connectWss.on('connection', (ws, req) => {
   const ipHash = hashClientIp(extractClientIp(req));
+  let headerToken = '';
+  if (typeof req.headers.authorization === 'string') {
+    headerToken = req.headers.authorization.replace(/^Bearer\s+/i, '').trim();
+  }
   const meta = {
     ipHash,
+    headerToken,
     roomId: null,
     deviceId: null,
+    verifiedUid: null,
     lastSeen: Date.now(),
   };
   connectSocketMeta.set(ws, meta);
@@ -2976,7 +2828,9 @@ connectWss.on('connection', (ws, req) => {
 
     switch (msg.type) {
       case 'register':
-        handleConnectRegister(ws, meta, msg);
+        handleConnectRegister(ws, meta, msg).catch(() => {
+          safeWsSend(ws, { type: 'error', code: 'REGISTER_FAILED', message: 'Registration failed' });
+        });
         break;
       case 'update_state':
       case 'state_update':
@@ -3074,6 +2928,22 @@ server.on('upgrade', (req, socket, head) => {
       pathname === '/ws/connect/' ||
       pathname === '/api/ws/connect'
     ) {
+      // Step 3: Validate Origin header on browser WebSocket upgrades
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+      if (origin && !isOriginAllowed(origin)) {
+        const serverHost = String(req.headers.host || '').toLowerCase();
+        let originHost = '';
+        try {
+          originHost = new URL(origin).host.toLowerCase();
+        } catch {
+          originHost = '';
+        }
+        if (!serverHost || originHost !== serverHost) {
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      }
       socket.setTimeout(0);
       connectWss.handleUpgrade(req, socket, head, (ws) => {
         connectWss.emit('connection', ws, req);
