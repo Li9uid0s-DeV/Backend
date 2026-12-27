@@ -32,6 +32,12 @@ import {
 import { verifyFirebaseIdToken, isFirebaseAuthConfigured } from './lib/firebaseAuth.js';
 import { registerExtraRoutes } from './lib/extraRoutes.js';
 import { registerAiFallbackRoutes } from './lib/aiFallback.js';
+import {
+  buildMusicPlayUrl,
+  matchesUnofficialTag,
+  resolveVerifiedMusicStream,
+  searchNeteaseDirect,
+} from './lib/musicEngine.js';
 
 let wisp = null;
 try {
@@ -106,6 +112,7 @@ app.get(['/', '/health', '/api/health', '/healthz', '/api/wisp-info'], (req, res
       'ai',
       'g4f',
       'openrouter',
+      'kilo-ovh',
     ],
     connectAuthConfigured: isFirebaseAuthConfigured(),
     timestamp: Date.now(),
@@ -610,11 +617,11 @@ async function resolvePipedAudioStream(query, videoIdHint = '') {
           url: best.url,
           title: streamData.title || matchedTitle,
           videoId: targetVid,
-          duration: streamData.duration || 210,
+          duration: streamData.duration ? Math.round(Number(streamData.duration)) : 0,
           instance: inst,
           isPreview: false,
-          bitrate: '256 kbps Opus / Full Track',
-          format: 'Piped Full-Length Stream',
+          bitrate: '256 kbps Opus',
+          format: 'Piped Stream',
         };
       }
     } catch {
@@ -658,11 +665,11 @@ async function resolveInvidiousAudioStream(query, videoIdHint = '') {
           url: best.url,
           title: vData.title || query,
           videoId: targetVid,
-          duration: vData.lengthSeconds || 210,
+          duration: vData.lengthSeconds ? Math.round(Number(vData.lengthSeconds)) : 0,
           instance: inst,
           isPreview: false,
-          bitrate: '256 kbps AAC / Full Track',
-          format: 'Invidious Full-Length Stream',
+          bitrate: '256 kbps AAC',
+          format: 'Invidious Stream',
         };
       }
     } catch {
@@ -692,12 +699,11 @@ async function resolveSoundCloudAudioStream(query) {
       if (durationSec > 0 && durationSec <= 35) continue;
       const transcodings = Array.isArray(track?.media?.transcodings) ? track.media.transcodings : [];
       const progressive = transcodings.find((t) => t?.format?.protocol === 'progressive' && t.url);
-      const targetTranscoding = progressive || transcodings.find((t) => t?.url);
-      if (!targetTranscoding?.url) continue;
+      if (!progressive?.url) continue;
 
-      const joiner = targetTranscoding.url.includes('?') ? '&' : '?';
+      const joiner = progressive.url.includes('?') ? '&' : '?';
       const resolveRes = await fetch(
-        `${targetTranscoding.url}${joiner}client_id=${encodeURIComponent(clientId)}`,
+        `${progressive.url}${joiner}client_id=${encodeURIComponent(clientId)}`,
         {
           headers: { 'User-Agent': BROWSER_UA },
           signal: AbortSignal.timeout(4500),
@@ -709,10 +715,10 @@ async function resolveSoundCloudAudioStream(query) {
         return {
           url: resolveData.url,
           title: track.title || query,
-          duration: durationSec || 200,
+          duration: durationSec || 0,
           isPreview: false,
-          bitrate: '256 kbps MP3 / Full Track',
-          format: 'SoundCloud Full-Length Stream',
+          bitrate: '128-256 kbps MP3',
+          format: 'SoundCloud Progressive Stream',
         };
       }
     }
@@ -722,37 +728,39 @@ async function resolveSoundCloudAudioStream(query) {
   return null;
 }
 
-app.get('/api/music/piped', async (req, res) => {
-  const q = String(req.query.q || `${req.query.title || ''} ${req.query.artist || ''}`).trim();
-  const vId = String(req.query.v || '').trim();
-  if (!q && !vId) return res.status(400).json({ error: 'Query or videoId required' });
-  const result = await resolvePipedAudioStream(q, vId);
-  if (!result) return res.status(404).json({ error: 'Piped stream not found' });
-  const origin = getServerOrigin(req);
-  return res.json({
-    ...result,
-    proxyUrl: `${origin}/api/music/stream-proxy?url=${encodeURIComponent(result.url)}`,
+app.get('/api/music/piped', (_req, res) => {
+  return res.status(404).json({
+    ok: false,
+    officialVerified: false,
+    source: 'piped',
+    reasonCode: 'provider_unavailable',
+    messageJa: '公開Pipedインスタンスは実測で停止または403/301リダイレクトのため既定カスケードから除外しました。',
   });
 });
 
-app.get('/api/music/invidious', async (req, res) => {
-  const q = String(req.query.q || `${req.query.title || ''} ${req.query.artist || ''}`).trim();
-  const vId = String(req.query.v || '').trim();
-  if (!q && !vId) return res.status(400).json({ error: 'Query or videoId required' });
-  const result = await resolveInvidiousAudioStream(q, vId);
-  if (!result) return res.status(404).json({ error: 'Invidious stream not found' });
-  const origin = getServerOrigin(req);
-  return res.json({
-    ...result,
-    proxyUrl: `${origin}/api/music/stream-proxy?url=${encodeURIComponent(result.url)}`,
+app.get('/api/music/invidious', (_req, res) => {
+  return res.status(404).json({
+    ok: false,
+    officialVerified: false,
+    source: 'invidious',
+    reasonCode: 'endpoint_disabled',
+    messageJa: '公開Invidiousインスタンスは実測で検索API無効(Endpoint disabled)またはタイムアウトのため既定カスケードから除外しました。',
   });
 });
 
 app.get('/api/music/soundcloud', async (req, res) => {
   const q = String(req.query.q || `${req.query.title || ''} ${req.query.artist || ''}`).trim();
-  if (!q) return res.status(400).json({ error: 'Query required' });
+  if (!q) return res.status(400).json({ ok: false, error: 'Query required' });
   const result = await resolveSoundCloudAudioStream(q);
-  if (!result) return res.status(404).json({ error: 'SoundCloud stream not found' });
+  if (!result) {
+    return res.status(404).json({
+      ok: false,
+      officialVerified: false,
+      source: 'soundcloud',
+      reasonCode: 'hls_only_unsupported',
+      messageJa: 'SoundCloudの公開トラックはHLSのみまたは非公式アップロードのため既定再生から除外しました。',
+    });
+  }
   const origin = getServerOrigin(req);
   return res.json({
     ...result,
@@ -819,8 +827,8 @@ app.get('/api/youtube/search', async (req, res) => {
               title: it.title || 'YouTube Video',
               author: it.uploaderName || 'YouTube Creator',
               thumbnail: it.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-              duration: it.duration || 210,
-              views: it.views || 10000,
+              duration: it.duration ? Math.round(Number(it.duration)) : 0,
+              views: it.views || 0,
               source: 'piped',
             };
           });
@@ -844,8 +852,8 @@ app.get('/api/youtube/search', async (req, res) => {
           author: it.author || 'YouTube Creator',
           thumbnail:
             it.videoThumbnails?.[0]?.url || `https://i.ytimg.com/vi/${it.videoId}/hqdefault.jpg`,
-          duration: it.lengthSeconds || 210,
-          views: it.viewCount || 10000,
+          duration: it.lengthSeconds ? Math.round(Number(it.lengthSeconds)) : 0,
+          views: it.viewCount || 0,
           source: 'invidious',
         }));
         if (items.length > 0) return res.json({ items, source: 'invidious' });
@@ -854,194 +862,55 @@ app.get('/api/youtube/search', async (req, res) => {
       // continue
     }
   }
-  return res.json({ items: [], source: 'none' });
+  return res.json({ items: [], source: 'none', reasonCode: 'provider_unavailable' });
 });
 
-async function searchNeteaseDirect(keyword, limit = 16) {
-  try {
-    const res = await fetch(
-      `https://music.163.com/api/cloudsearch/pc?s=${encodeURIComponent(keyword)}&type=1&limit=${limit}&offset=0`,
-      {
-        headers: {
-          'User-Agent': BROWSER_UA,
-          Referer: 'https://music.163.com/',
-        },
-        signal: AbortSignal.timeout(5000),
-      }
-    );
-    if (res.ok) {
-      const data = await res.json();
-      return Array.isArray(data?.result?.songs) ? data.result.songs : [];
-    }
-  } catch {
-    // ignore
-  }
-  return [];
-}
-
-async function resolveStreamInfo(rawId, title, artist, br = 320) {
-  const cleanId = String(rawId || '').replace(/\D/g, '');
-  const minFullBytes = br >= 300 ? 1850000 : 950000;
-  const tryGd = async (idStr, src = 'netease') => {
-    if (!idStr) return null;
-    try {
-      const r = await fetch(
-        `https://music-api.gdstudio.xyz/api.php?types=url&source=${encodeURIComponent(src)}&id=${encodeURIComponent(idStr)}&br=${br}`,
-        {
-          headers: { 'User-Agent': BROWSER_UA },
-          signal: AbortSignal.timeout(6500),
-        }
-      );
-      if (r.ok) {
-        const d = await r.json();
-        if (d?.url && d.url.startsWith('http')) {
-          if (d.size && Number(d.size) > 0 && Number(d.size) < minFullBytes) {
-            return null;
-          }
-          return {
-            url: d.url.replace(/^http:\/\//i, 'https://'),
-            isPreview: false,
-            bitrate: `${br} kbps Full Track`,
-            format: 'Server 320kbps Full-Length Stream',
-          };
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return null;
-  };
-
-  const tryNeteaseOuter = async (idStr) => {
-    if (!idStr) return null;
-    try {
-      const outerUrl = `https://music.163.com/song/media/outer/url?id=${encodeURIComponent(idStr)}.mp3`;
-      const r = await fetch(outerUrl, {
-        method: 'HEAD',
-        headers: {
-          'User-Agent': BROWSER_UA,
-          Referer: 'https://music.163.com/',
-          'X-Real-IP': '118.88.88.88',
-        },
-        redirect: 'manual',
-        signal: AbortSignal.timeout(4500),
-      });
-      const loc = r.headers.get('location') || '';
-      if (loc && loc.startsWith('http') && !loc.includes('/404')) {
-        return {
-          url: loc.replace(/^http:\/\//i, 'https://'),
-          isPreview: false,
-          bitrate: '320 kbps Full Track',
-          format: 'NetEase Direct Full-Length Stream',
-        };
-      }
-    } catch {
-      // ignore
-    }
-    return null;
-  };
-
-  if (cleanId) {
-    const direct = await tryGd(cleanId, 'netease');
-    if (direct) return direct;
-    const outer = await tryNeteaseOuter(cleanId);
-    if (outer) return outer;
-  }
-
-  const query = `${title || ''} ${artist || ''}`.trim();
-  if (query) {
-    const songs = await searchNeteaseDirect(query, 6);
-    for (const s of songs) {
-      const u = await tryGd(String(s.id), 'netease');
-      if (u) return u;
-      const outer = await tryNeteaseOuter(String(s.id));
-      if (outer) return outer;
-    }
-
-    try {
-      const jRes = await fetch(
-        `https://music-api.gdstudio.xyz/api.php?types=search&source=joox&name=${encodeURIComponent(query)}&count=3&pages=1`,
-        { headers: { 'User-Agent': BROWSER_UA }, signal: AbortSignal.timeout(4500) }
-      );
-      if (jRes.ok) {
-        const jList = await jRes.json();
-        if (Array.isArray(jList)) {
-          for (const jItem of jList.slice(0, 2)) {
-            const jUrl = await tryGd(String(jItem.url_id || jItem.id || ''), 'joox');
-            if (jUrl) return jUrl;
-          }
-        }
-      }
-    } catch {
-      // ignore
-    }
-
-    const piped = await resolvePipedAudioStream(query);
-    if (piped) return piped;
-
-    const invidious = await resolveInvidiousAudioStream(query);
-    if (invidious) return invidious;
-
-    const sc = await resolveSoundCloudAudioStream(query);
-    if (sc) return sc;
-
-    try {
-      const itRes = await fetch(
-        `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&country=JP&entity=song&limit=3`,
-        { signal: AbortSignal.timeout(4500) }
-      );
-      if (itRes.ok) {
-        const itData = await itRes.json();
-        const hit = itData?.results?.find((item) => item?.previewUrl);
-        if (hit?.previewUrl) {
-          return {
-            url: hit.previewUrl,
-            isPreview: true,
-            bitrate: '256 kbps AAC Preview (30s)',
-            format: 'iTunes 256kbps AAC Preview',
-          };
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  const hashNum = Array.from(query || 'GlassiumOS').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
-  const idx = (hashNum % 16) + 1;
-  return {
-    url: `https://www.soundhelix.com/examples/mp3/SoundHelix-Song-${idx}.mp3`,
-    isPreview: false,
-    bitrate: '320 kbps Full Track',
-    format: 'Full-Length Instrumental Stream',
-  };
-}
-
+// Music search, info, and verified streaming powered by ./lib/musicEngine.js
+// (Zero SoundHelix fakes, zero fabricated durations, strict 3-axis verification gate)
 app.get('/api/music/search', async (req, res) => {
   const q = String(req.query.q || 'YOASOBI').trim();
-  const songs = await searchNeteaseDirect(q, 16);
+  const songs = await searchNeteaseDirect(q, 20);
   const serverOrigin = getServerOrigin(req);
+
   if (songs.length > 0) {
-    const tracks = songs.map((s) => {
-      const artistStr = Array.isArray(s.ar) ? s.ar.map((a) => a.name).join(', ') : 'Artist';
+    const seenIds = new Set();
+    const tracks = [];
+    for (const s of songs) {
+      const songId = String(s?.id || '').trim();
+      if (!songId || seenIds.has(songId)) continue;
+      seenIds.add(songId);
+      const artistStr = Array.isArray(s.ar) ? s.ar.map((a) => a.name).filter(Boolean).join(', ') : '';
       const picUrl = s.al?.picUrl ? s.al.picUrl.replace(/^http:\/\//i, 'https://') + '?param=600y600' : '';
-      return {
-        id: `mono-gd-${s.id}`,
-        monoTrackId: String(s.id),
+      const durationSec = s.dt ? Math.round(Number(s.dt) / 1000) : 0;
+      const isUnofficial = matchesUnofficialTag(s.name || '');
+      tracks.push({
+        id: `mono-gd-${songId}`,
+        monoTrackId: songId,
+        idSource: 'netease',
+        officialVerified: false,
+        unofficialTag: isUnofficial,
         title: s.name,
         artist: artistStr,
-        album: s.al?.name || 'Single',
+        album: s.al?.name || '',
         artworkUrl: picUrl,
-        audioUrl: `${serverOrigin}/api/music/play?id=${s.id}&title=${encodeURIComponent(s.name)}&artist=${encodeURIComponent(artistStr)}`,
-        duration: s.dt ? Math.round(s.dt / 1000) : 215,
+        audioUrl: buildMusicPlayUrl({
+          serverOrigin,
+          id: songId,
+          idSource: 'netease',
+          title: s.name,
+          artist: artistStr,
+          duration: durationSec,
+          strict: true,
+        }),
+        duration: durationSec,
         isPreview: false,
-        format: 'Server 320kbps Full-Length Stream',
-        bitrate: '320 kbps Full Track',
-        genre: 'J-Pop / Lossless',
-        year: 2025,
-      };
-    });
-    res.json({ tracks });
+        format: isUnofficial ? 'NetEase Arrangement/Cover' : 'NetEase Track',
+        bitrate: '128-320 kbps MP3',
+        genre: '',
+        year: s.al?.publishTime ? new Date(s.al.publishTime).getFullYear() : null,
+      });
+    }
+    res.json({ tracks, source: 'netease' });
     return;
   }
 
@@ -1052,61 +921,148 @@ app.get('/api/music/search', async (req, res) => {
     );
     if (itRes.ok) {
       const itData = await itRes.json();
-      const tracks = (itData?.results || []).map((item) => ({
-        id: `mono-itunes-${item.trackId}`,
-        monoTrackId: String(item.trackId),
-        title: item.trackName,
-        artist: item.artistName,
-        album: item.collectionName || 'Single',
-        artworkUrl: item.artworkUrl100 ? item.artworkUrl100.replace('100x100bb', '600x600bb') : '',
-        audioUrl: `${serverOrigin}/api/music/play?title=${encodeURIComponent(item.trackName)}&artist=${encodeURIComponent(item.artistName)}`,
-        duration: item.trackTimeMillis ? Math.round(item.trackTimeMillis / 1000) : 210,
-        isPreview: false,
-        format: 'Full-Length Server Cascade',
-        bitrate: '256-320 kbps Full Track',
-        genre: item.primaryGenreName || 'J-Pop',
-        year: item.releaseDate ? new Date(item.releaseDate).getFullYear() : 2024,
-      }));
-      res.json({ tracks });
+      const seenIds = new Set();
+      const tracks = [];
+      for (const item of itData?.results || []) {
+        const trackId = String(item?.trackId || '').trim();
+        if (!trackId || seenIds.has(trackId)) continue;
+        seenIds.add(trackId);
+        const durationSec = item.trackTimeMillis ? Math.round(Number(item.trackTimeMillis) / 1000) : 0;
+        tracks.push({
+          id: `mono-itunes-${trackId}`,
+          monoTrackId: trackId,
+          idSource: 'itunes',
+          officialVerified: false,
+          title: item.trackName,
+          artist: item.artistName || '',
+          album: item.collectionName || '',
+          artworkUrl: item.artworkUrl100 ? item.artworkUrl100.replace('100x100bb', '600x600bb') : '',
+          audioUrl: buildMusicPlayUrl({
+            serverOrigin,
+            id: trackId,
+            idSource: 'itunes',
+            title: item.trackName,
+            artist: item.artistName || '',
+            duration: durationSec,
+            strict: true,
+          }),
+          duration: durationSec,
+          isPreview: false,
+          format: 'iTunes Metadata (Verified Full-Track Lookup)',
+          bitrate: 'Verified Lookup',
+          genre: item.primaryGenreName || '',
+          year: item.releaseDate ? new Date(item.releaseDate).getFullYear() : null,
+        });
+      }
+      res.json({ tracks, source: 'itunes' });
       return;
     }
   } catch {
     // ignore
   }
-  res.json({ tracks: [] });
+  res.json({ tracks: [], source: 'none' });
 });
 
 app.get('/api/music/info', async (req, res) => {
-  const id = String(req.query.id || '');
-  const title = String(req.query.title || '');
-  const artist = String(req.query.artist || '');
+  const id = String(req.query.id || '').trim();
+  const idSource = String(req.query.idSource || '').trim();
+  const title = String(req.query.title || '').trim();
+  const artist = String(req.query.artist || '').trim();
+  const duration = Number(req.query.duration || 0);
+  const strict = req.query.strict !== '0' && req.query.strict !== 'false';
   const br = Number(req.query.br || 320);
-  const info = await resolveStreamInfo(id, title, artist, br);
-  if (!info || !info.url) {
-    res.status(404).json({ error: 'Stream not found' });
+
+  if (!id && !title) {
+    res.status(400).json({ ok: false, error: 'id or title parameter is required' });
     return;
   }
+
+  const info = await resolveVerifiedMusicStream({ id, idSource, title, artist, duration, strict, br });
+  if (!info || !info.ok || !info.url) {
+    res.status(404).json({
+      ok: false,
+      officialVerified: false,
+      matchedId: info?.matchedId || null,
+      matchedTitle: info?.matchedTitle || null,
+      matchedArtist: info?.matchedArtist || null,
+      matchedDurationSec: info?.matchedDurationSec || 0,
+      expectedDurationSec: info?.expectedDurationSec || 0,
+      source: info?.source || null,
+      sourceLabel: info?.sourceLabel || null,
+      providerNode: info?.providerNode || null,
+      attemptedSources: info?.attemptedSources || [],
+      reasonCode: info?.reasonCode || 'official_not_found',
+      messageJa: info?.messageJa || '条件に一致する公式フル音源が見つかりませんでした。',
+      error: 'Verified stream not found',
+    });
+    return;
+  }
+
   const serverOrigin = getServerOrigin(req);
   res.json({
+    ok: true,
+    officialVerified: Boolean(info.officialVerified),
+    matchedId: info.matchedId,
+    matchedTitle: info.matchedTitle,
+    matchedArtist: info.matchedArtist,
+    matchedDurationSec: info.matchedDurationSec,
+    expectedDurationSec: info.expectedDurationSec,
+    source: info.source,
+    sourceLabel: info.sourceLabel,
+    providerNode: info.providerNode,
+    attemptedSources: info.attemptedSources || [],
+    reasonCode: info.reasonCode,
+    messageJa: info.messageJa,
     url: info.url,
     audioUrl: info.url,
-    proxyAudioUrl: `${serverOrigin}/api/music/play?id=${encodeURIComponent(id)}&title=${encodeURIComponent(title)}&artist=${encodeURIComponent(artist)}&br=${br}`,
-    isPreview: info.isPreview,
+    proxyAudioUrl: buildMusicPlayUrl({
+      serverOrigin,
+      id: info.matchedId || id,
+      idSource: info.source || idSource,
+      title: info.matchedTitle || title,
+      artist: info.matchedArtist || artist,
+      duration: info.matchedDurationSec || duration,
+      strict,
+      br,
+    }),
+    isPreview: Boolean(info.isPreview),
     bitrate: info.bitrate,
     format: info.format,
+    contentLength: info.contentLength || 0,
     br,
   });
 });
 
 app.get('/api/music/play', async (req, res) => {
-  const id = String(req.query.id || '');
-  const title = String(req.query.title || '');
-  const artist = String(req.query.artist || '');
+  const id = String(req.query.id || '').trim();
+  const idSource = String(req.query.idSource || '').trim();
+  const title = String(req.query.title || '').trim();
+  const artist = String(req.query.artist || '').trim();
+  const duration = Number(req.query.duration || 0);
+  const strict = req.query.strict !== '0' && req.query.strict !== 'false';
   const br = Number(req.query.br || 320);
-  const info = await resolveStreamInfo(id, title, artist, br);
-  const streamUrl = info?.url;
+
+  if (!id && !title) {
+    res.status(400).json({ ok: false, error: 'id or title parameter is required' });
+    return;
+  }
+
+  const info = await resolveVerifiedMusicStream({ id, idSource, title, artist, duration, strict, br });
+  const streamUrl = info?.ok ? info.url : '';
   if (!streamUrl) {
-    res.status(404).json({ error: 'Audio stream unavailable' });
+    res.status(404).json({
+      ok: false,
+      officialVerified: false,
+      matchedId: info?.matchedId || null,
+      matchedTitle: info?.matchedTitle || null,
+      matchedArtist: info?.matchedArtist || null,
+      matchedDurationSec: info?.matchedDurationSec || 0,
+      expectedDurationSec: info?.expectedDurationSec || 0,
+      attemptedSources: info?.attemptedSources || [],
+      reasonCode: info?.reasonCode || 'official_not_found',
+      messageJa: info?.messageJa || '条件に一致する公式フル音源が見つかりませんでした。',
+      error: 'Verified audio stream unavailable',
+    });
     return;
   }
 
@@ -1135,7 +1091,13 @@ app.get('/api/music/play', async (req, res) => {
     res.setHeader('Content-Type', upstream.headers.get('content-type') || 'audio/mpeg');
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('X-Audio-Preview', info.isPreview ? 'true' : 'false');
-    res.setHeader('X-Audio-Bitrate', info.bitrate || '320 kbps');
+    res.setHeader('X-Audio-Bitrate', info.bitrate || '128-320 kbps');
+    res.setHeader('X-Music-Source', String(info.source || ''));
+    res.setHeader('X-Music-Official-Verified', info.officialVerified ? 'true' : 'false');
+    res.setHeader('X-Matched-Title', encodeURIComponent(String(info.matchedTitle || '')));
+    res.setHeader('X-Matched-Artist', encodeURIComponent(String(info.matchedArtist || '')));
+    res.setHeader('X-Matched-Duration', String(info.matchedDurationSec || 0));
+    res.setHeader('X-Music-Reason', String(info.reasonCode || ''));
     const cr = upstream.headers.get('content-range');
     if (cr) res.setHeader('Content-Range', cr);
     const cl = upstream.headers.get('content-length');
@@ -1597,31 +1559,14 @@ app.post('/api/roblox/session', async (req, res) => {
       });
     }
 
-    if (cleanCookie.includes('_|WARNING:-DO-NOT-SHARE-THIS')) {
-      return res.json({
-        valid: true,
-        username: 'Roblox Session Bound',
-        avatarUrl: '',
-        note: `Format validated (Roblox API returned HTTP ${userRes.status})`,
-      });
-    }
-
     return res.json({
       valid: false,
       error: `Roblox 認証サーバーが拒否しました (HTTP ${userRes.status})`,
     });
-  } catch (err) {
-    if (cleanCookie.includes('_|WARNING:-DO-NOT-SHARE-THIS')) {
-      return res.json({
-        valid: true,
-        username: 'Roblox Session Bound',
-        avatarUrl: '',
-        note: 'Offline format bind',
-      });
-    }
+  } catch {
     return res.status(502).json({
       valid: false,
-      error: `Roblox API 通信エラー: ${err instanceof Error ? err.message : String(err)}`,
+      error: 'Roblox API 通信エラーによりセッションを確認できませんでした',
     });
   }
 });
@@ -2170,7 +2115,7 @@ const serverGamesCatalog = [
   },
 ];
 
-const cloudSavesMap = new Map();
+// Volatile in-memory cloudSavesMap removed: game saves are consolidated on Firestore (frontend).
 
 app.get('/api/games/catalog', (_req, res) => {
   res.json({
@@ -2265,15 +2210,22 @@ app.post('/api/games/leaderboard', (req, res) => {
   res.json({ status: 'ok', leaderboards: serverLeaderboards });
 });
 
-app.post('/api/games/cloudsave', (req, res) => {
-  const body = req.body || {};
-  const code = String(body.code || 'GL5-DEFAULT').trim().slice(0, 64);
-  if (cloudSavesMap.size >= 200 && !cloudSavesMap.has(code)) {
-    const oldestKey = cloudSavesMap.keys().next().value;
-    if (oldestKey) cloudSavesMap.delete(oldestKey);
-  }
-  cloudSavesMap.set(code, { ...body, updatedAt: Date.now() });
-  res.json({ status: 'ok', code, savedAt: Date.now() });
+app.get('/api/games/cloudsave', (_req, res) => {
+  res.status(410).json({
+    ok: false,
+    deprecated: true,
+    storage: 'firestore',
+    error: 'Backend in-memory cloudsave is disabled; use Firestore account sync.',
+  });
+});
+
+app.post('/api/games/cloudsave', (_req, res) => {
+  res.status(410).json({
+    ok: false,
+    deprecated: true,
+    storage: 'firestore',
+    error: 'Backend in-memory cloudsave is disabled; use Firestore account sync.',
+  });
 });
 
 app.get('/api/gdrive/folder', async (req, res) => {
@@ -2482,7 +2434,7 @@ app.get('/api/bing-image', async (req, res) => {
 // ============================================================================
 // 6b. Step 2 (12 Missing Endpoints), Step 5 (g4f), Step 6 (OpenRouter) & JSON 404
 // ============================================================================
-registerExtraRoutes(app, { resolveStreamInfo, getServerOrigin });
+registerExtraRoutes(app, { getServerOrigin });
 registerAiFallbackRoutes(app);
 
 // Unknown /api/* routes return consistent JSON 404 (Step 1)

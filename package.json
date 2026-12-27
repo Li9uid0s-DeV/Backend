@@ -11,8 +11,8 @@
   "scripts": {
     "start": "node --max-old-space-size=320 server.js",
     "dev": "node server.js",
-    "build": "node --check server.js && node --check lib/security.js && node --check lib/firebaseAuth.js && node --check lib/extraRoutes.js && node --check lib/aiFallback.js",
-    "lint": "node --check server.js && node --check lib/security.js && node --check lib/firebaseAuth.js && node --check lib/extraRoutes.js && node --check lib/aiFallback.js"
+    "build": "node --check server.js && node --check lib/security.js && node --check lib/firebaseAuth.js && node --check lib/musicEngine.js && node --check lib/extraRoutes.js && node --check lib/aiFallback.js",
+    "lint": "node --check server.js && node --check lib/security.js && node --check lib/firebaseAuth.js && node --check lib/musicEngine.js && node --check lib/extraRoutes.js && node --check lib/aiFallback.js"
   },
   "dependencies": {
     "@google/genai": "^2.31.0",
