@@ -1178,16 +1178,28 @@ app.get('/api/music/lyrics', async (req, res) => {
 });
 
 app.post('/api/music/translate-lyrics', async (req, res) => {
-  const lines = Array.isArray(req.body?.lines) ? req.body.lines : [];
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (apiKey && apiKey.trim() !== '' && lines.length > 0) {
+  const lines = Array.isArray(req.body?.lines) ? req.body.lines.slice(0, 200).map((l) => String(l ?? '')) : [];
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (apiKey && lines.length > 0) {
     try {
-      const ai = new GoogleGenAI({ apiKey });
-      const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: `Translate the following song lyric lines cleanly into Japanese. Return ONLY a JSON array of translated strings with exact length ${lines.length}.\n${JSON.stringify(lines)}`,
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
       });
-      const raw = (response.text || '').replace(/```json|```/g, '').trim();
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: `Translate the following song lyric lines cleanly into Japanese. Return a JSON array of translated strings with exact length ${lines.length}.\n${JSON.stringify(lines)}`,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+        },
+      });
+      const raw = (interaction.output_text || '').replace(/```json|```/g, '').trim();
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
         return res.json({ translations: parsed });
@@ -2069,8 +2081,8 @@ app.all('/api/ai/chat', async (req, res) => {
 app.post('/api/ai/generate-game', async (req, res) => {
   const { title = 'AI Neon Game', prompt = '', genre = 'auto', theme = 'Cyberpunk Neon', difficulty = 'NORMAL' } =
     req.body || {};
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (apiKey && apiKey.trim() !== '') {
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (apiKey) {
     try {
       const ai = new GoogleGenAI({
         apiKey,
@@ -2078,20 +2090,21 @@ app.post('/api/ai/generate-game', async (req, res) => {
       });
       const sysPrompt =
         'You are an expert HTML5 Canvas game developer. Return ONLY a complete, self-contained, playable HTML5 document (starting with <!DOCTYPE html> and ending with </html>) containing a <canvas> game with keyboard/mouse controls, score HUD, particle effects, and 60fps requestAnimationFrame loop. Do not wrap in markdown fences.';
-      const userMsg = `Create a playable HTML5 canvas game.\nTitle: ${title}\nDescription: ${prompt}\nGenre: ${genre}\nVisual Theme: ${theme}\nDifficulty: ${difficulty}`;
-      const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: userMsg,
-        config: { systemInstruction: sysPrompt },
+      const userMsg = `Create a playable HTML5 canvas game.\nTitle: ${String(title).slice(0, 120)}\nDescription: ${String(prompt).slice(0, 2000)}\nGenre: ${String(genre).slice(0, 60)}\nVisual Theme: ${String(theme).slice(0, 80)}\nDifficulty: ${String(difficulty).slice(0, 40)}`;
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: sysPrompt,
+        input: userMsg,
+        store: false,
       });
-      const rawText = (response.text || '').trim();
+      const rawText = (interaction.output_text || '').trim();
       const cleaned = rawText
         .replace(/^```html\s*/i, '')
         .replace(/^```\s*/i, '')
         .replace(/```\s*$/i, '')
         .trim();
       if (cleaned.includes('<canvas') && cleaned.includes('</html>')) {
-        res.json({ status: 'ok', htmlCode: cleaned, model: 'gemini-2.5-flash' });
+        res.json({ status: 'ok', htmlCode: cleaned, model: 'gemini-helium' });
         return;
       }
     } catch {
@@ -2326,23 +2339,23 @@ app.get('/api/gdrive/html', async (req, res) => {
   }
   try {
     let dlUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`;
-    let upstream = await fetch(dlUrl, {
-      headers: { 'User-Agent': BROWSER_UA },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(10000),
-    });
+    let { response: upstream } = await fetchWithSafeRedirects(
+      dlUrl,
+      { headers: { 'User-Agent': BROWSER_UA } },
+      AbortSignal.timeout(10000)
+    );
     const contentType = upstream.headers.get('content-type') || '';
     const contentDisp = upstream.headers.get('content-disposition') || '';
     if (!contentDisp.includes('attachment') && contentType.includes('text/html')) {
-      const previewText = await upstream.text();
+      const previewText = await readBoundedText(upstream.body, MAX_HTML_BYTES);
       const uuidMatch = previewText.match(/name="uuid"\s+value="([^"]+)"/);
       if (uuidMatch && previewText.includes('download-form')) {
         dlUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t&uuid=${encodeURIComponent(uuidMatch[1])}`;
-        upstream = await fetch(dlUrl, {
-          headers: { 'User-Agent': BROWSER_UA },
-          redirect: 'follow',
-          signal: AbortSignal.timeout(10000),
-        });
+        ({ response: upstream } = await fetchWithSafeRedirects(
+          dlUrl,
+          { headers: { 'User-Agent': BROWSER_UA } },
+          AbortSignal.timeout(10000)
+        ));
       } else {
         applyCorsAndFrameHeaders(req, res);
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -2429,19 +2442,30 @@ app.get('/api/bing-wallpaper', async (req, res) => {
   });
 });
 
+function isStrictBingImageUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'www.bing.com' && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
 app.get('/api/bing-image', async (req, res) => {
   const idx = Math.max(0, parseInt(String(req.query.idx || '0'), 10) || 0);
   let targetUrl = typeof req.query.u === 'string' ? req.query.u : '';
-  if (!targetUrl || !targetUrl.startsWith('https://www.bing.com/')) {
+  if (!isStrictBingImageUrl(targetUrl)) {
     const list = await fetchKoyebBingList(getServerOrigin(req));
     if (list.length > 0) targetUrl = list[idx % list.length].rawUrl;
   }
-  if (targetUrl && targetUrl.startsWith('https://www.bing.com/')) {
+  if (isStrictBingImageUrl(targetUrl)) {
     try {
-      const imgRes = await fetch(targetUrl, {
-        headers: { 'User-Agent': BROWSER_UA, Referer: 'https://www.bing.com/' },
-        signal: AbortSignal.timeout(7000),
-      });
+      const safeUrl = await validatePublicTargetUrl(targetUrl);
+      const { response: imgRes } = await fetchWithSafeRedirects(
+        safeUrl,
+        { headers: { 'User-Agent': BROWSER_UA, Referer: 'https://www.bing.com/' } },
+        AbortSignal.timeout(7000)
+      );
       if (imgRes.ok) {
         res.setHeader('Content-Type', imgRes.headers.get('content-type') || 'image/jpeg');
         res.setHeader('Cache-Control', 'public, max-age=3600');
