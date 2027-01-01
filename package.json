@@ -1,18 +1,18 @@
 {
   "name": "glassiumos-backend",
   "private": true,
-  "version": "1.0.0",
-  "description": "GlassiumOS 5 Dedicated Backend Server",
+  "version": "6.0.0",
+  "description": "GlassiumOS 6 Dedicated Backend Server",
   "main": "server.js",
   "type": "module",
   "engines": {
-    "node": "22.x"
+    "node": ">=20.0.0"
   },
   "scripts": {
     "start": "node --max-old-space-size=320 server.js",
     "dev": "node server.js",
-    "build": "node --check server.js && node --check lib/security.js && node --check lib/firebaseAuth.js && node --check lib/musicEngine.js && node --check lib/extraRoutes.js && node --check lib/aiFallback.js",
-    "lint": "node --check server.js && node --check lib/security.js && node --check lib/firebaseAuth.js && node --check lib/musicEngine.js && node --check lib/extraRoutes.js && node --check lib/aiFallback.js"
+    "build": "node --check server.js && node --check lib/security.js && node --check lib/firebaseAuth.js && node --check lib/musicEngine.js && node --check lib/musicV6Routes.js && node --check lib/extraRoutes.js && node --check lib/aiFallback.js",
+    "lint": "node --check server.js && node --check lib/security.js && node --check lib/firebaseAuth.js && node --check lib/musicEngine.js && node --check lib/musicV6Routes.js && node --check lib/extraRoutes.js && node --check lib/aiFallback.js"
   },
   "dependencies": {
     "@google/genai": "^2.31.0",

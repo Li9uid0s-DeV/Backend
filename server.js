@@ -32,6 +32,7 @@ import {
 import { verifyFirebaseIdToken, isFirebaseAuthConfigured } from './lib/firebaseAuth.js';
 import { registerExtraRoutes } from './lib/extraRoutes.js';
 import { registerAiFallbackRoutes } from './lib/aiFallback.js';
+import { registerMusicV6Routes } from './lib/musicV6Routes.js';
 import {
   buildMusicPlayUrl,
   matchesUnofficialTag,
@@ -70,31 +71,89 @@ function getServerOrigin(req) {
   return `${proto}://${host}`;
 }
 
-// 動作確認＆スリープ解除＆ヘルスチェック用エンドポイント
-app.get(['/', '/health', '/api/health', '/healthz', '/api/wisp-info'], (req, res) => {
-  const proto = req.headers['x-forwarded-proto'] === 'https' ? 'wss' : 'ws';
+function buildWispInfoPayload(req) {
+  const fwdProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const wsProto = fwdProto === 'https' ? 'wss' : 'ws';
   const host = req.headers.host || `localhost:${PORT}`;
-  const aiConfigured = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim() !== '');
-  const mem = process.memoryUsage();
-  res.status(200).json({
-    status: 'online',
+  return {
     ok: true,
+    status: 'online',
     service: 'GlassiumOS Backend',
-    aiConfigured,
+    version: '6.0',
+    wispAvailable: Boolean(wisp),
+    bareAvailable: true,
+    wispEndpoint: `${wsProto}://${host}/wisp/`,
+    bareEndpoint: `${getServerOrigin(req)}/bare/`,
+    connectEndpoint: `${wsProto}://${host}/ws/connect`,
     endpoints: {
-      health: '/health',
-      proxy: '/proxy?url=',
+      health: '/api/health',
       wisp: '/wisp/',
       bare: '/bare/',
+      proxy: '/api/proxy?url=',
+      connect: '/ws/connect',
+    },
+    timestamp: Date.now(),
+  };
+}
+
+// Dedicated Wisp / Bare endpoint discovery
+app.get('/api/wisp-info', (req, res) => {
+  res.status(200).json(buildWispInfoPayload(req));
+});
+
+// Unified Health Check (/, /health, /api/health, /healthz) — always 200 JSON
+app.get(['/', '/health', '/api/health', '/healthz'], (req, res) => {
+  const fwdProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const wsProto = fwdProto === 'https' ? 'wss' : 'ws';
+  const host = req.headers.host || `localhost:${PORT}`;
+  const geminiConfigured = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim() !== '');
+  const openrouterConfigured = Boolean(process.env.OPENROUTER_API_KEY && process.env.OPENROUTER_API_KEY.trim() !== '');
+  const deeplConfigured = Boolean(process.env.DEEPL_API_KEY && process.env.DEEPL_API_KEY.trim() !== '');
+  const tmdbConfigured = Boolean(process.env.TMDB_API_KEY && process.env.TMDB_API_KEY.trim() !== '');
+  const mem = process.memoryUsage();
+  res.status(200).json({
+    ok: true,
+    status: 'online',
+    service: 'GlassiumOS Backend',
+    version: '6.0',
+    aiConfigured: geminiConfigured || openrouterConfigured,
+    providersConfigured: {
+      gemini: geminiConfigured,
+      openrouter: openrouterConfigured,
+      deepl: deeplConfigured,
+      tmdb: tmdbConfigured,
+    },
+    endpoints: {
+      health: '/api/health',
+      wisp: '/wisp/',
+      bare: '/bare/',
+      proxy: '/api/proxy?url=',
       connect: '/ws/connect',
     },
     memoryMB: {
       rss: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
       heapUsed: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
     },
-    wispEndpoint: `${proto}://${host}/wisp/`,
+    wispEndpoint: `${wsProto}://${host}/wisp/`,
     bareEndpoint: `${getServerOrigin(req)}/bare/`,
-    connectEndpoint: `${proto}://${host}/ws/connect`,
+    connectEndpoint: `${wsProto}://${host}/ws/connect`,
+    engines: [
+      'bare',
+      ...(wisp ? ['wisp'] : []),
+      'ultraviolet',
+      'scramjet',
+      'connect',
+      'music-v6',
+      'lyrics-multi',
+      'monochrome-api',
+      'ai-multi',
+    ],
     capabilities: [
       'wisp',
       'bare',
@@ -102,6 +161,9 @@ app.get(['/', '/health', '/api/health', '/healthz', '/api/wisp-info'], (req, res
       'ultraviolet',
       'scramjet',
       'music',
+      'lyrics-multi',
+      'lyrics-enrich',
+      'monochrome-api',
       'piped',
       'invidious',
       'soundcloud',
@@ -1140,17 +1202,65 @@ app.get('/api/music/lyrics', async (req, res) => {
 });
 
 app.post('/api/music/translate-lyrics', async (req, res) => {
-  const lines = Array.isArray(req.body?.lines) ? req.body.lines.slice(0, 200).map((l) => String(l ?? '')) : [];
-  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
-  if (apiKey && lines.length > 0) {
+  const lines = Array.isArray(req.body?.lines) ? req.body.lines.slice(0, 200).map((l) => String(l ?? '').slice(0, 400)) : [];
+  const targetLangRaw = String(req.body?.targetLang || 'JA').trim().toUpperCase();
+  const targetLang = targetLangRaw === 'EN' ? 'EN' : 'JA';
+
+  if (lines.length === 0) {
+    return res.json({ ok: true, source: 'none', translations: [] });
+  }
+
+  // 1. Prefer DeepL API when DEEPL_API_KEY is configured (auto-detects :fx free endpoint)
+  const deeplKey = String(process.env.DEEPL_API_KEY || '').trim();
+  if (deeplKey) {
+    try {
+      const deeplHost = deeplKey.endsWith(':fx')
+        ? 'https://api-free.deepl.com'
+        : 'https://api.deepl.com';
+      const resp = await fetch(`${deeplHost}/v2/translate`, {
+        method: 'POST',
+        headers: {
+          Authorization: `DeepL-Auth-Key ${deeplKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          text: lines,
+          target_lang: targetLang,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (resp.ok) {
+        const data = await resp.json().catch(() => null);
+        const translated = Array.isArray(data?.translations)
+          ? data.translations.map((t, i) => String(t?.text ?? lines[i]))
+          : [];
+        if (translated.length === lines.length) {
+          return res.json({
+            ok: true,
+            configured: true,
+            source: 'deepl',
+            targetLang,
+            translations: translated,
+          });
+        }
+      }
+    } catch {
+      // Fall through cleanly to Gemini / original lines
+    }
+  }
+
+  // 2. Fallback to Gemini when GEMINI_API_KEY is configured
+  const geminiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (geminiKey) {
     try {
       const ai = new GoogleGenAI({
-        apiKey,
+        apiKey: geminiKey,
         httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
       });
+      const langName = targetLang === 'EN' ? 'English' : 'Japanese';
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
-        input: `Translate the following song lyric lines cleanly into Japanese. Return a JSON array of translated strings with exact length ${lines.length}.\n${JSON.stringify(lines)}`,
+        input: `Translate the following song lyric lines cleanly into ${langName}. Return a JSON array of translated strings with exact length ${lines.length}.\n${JSON.stringify(lines)}`,
         store: false,
         response_format: {
           type: 'text',
@@ -1163,14 +1273,29 @@ app.post('/api/music/translate-lyrics', async (req, res) => {
       });
       const raw = (interaction.output_text || '').replace(/```json|```/g, '').trim();
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        return res.json({ translations: parsed });
+      if (Array.isArray(parsed) && parsed.length === lines.length) {
+        return res.json({
+          ok: true,
+          configured: true,
+          source: 'gemini',
+          targetLang,
+          translations: parsed.map((s) => String(s ?? '')),
+        });
       }
     } catch {
       // fall through
     }
   }
-  return res.json({ translations: lines });
+
+  // 3. Honest non-crashing fallback when keys are unset or upstream failed
+  return res.json({
+    ok: true,
+    configured: Boolean(deeplKey || geminiKey),
+    source: 'fallback',
+    targetLang,
+    translations: lines,
+    notice: 'DEEPL_API_KEY / GEMINI_API_KEY が未設定または一時的に利用できないため原文を返しました。',
+  });
 });
 
 // ============================================================================
@@ -1985,78 +2110,188 @@ app.get(['/api/entertainment/search', '/api/entertainment/mapple/movies', '/api/
 // 6. Gemini AI Chat, Game Generator, Catalog, Drive & Bing Wallpapers
 // ============================================================================
 app.all('/api/ai/chat', async (req, res) => {
-  const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
-  const lastMsg = messages[messages.length - 1]?.content || req.query.q || 'こんにちは';
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const messages = Array.isArray(body.messages) ? body.messages.slice(-30) : [];
+  const wantsStream =
+    body.stream === true ||
+    req.query.stream === '1' ||
+    String(req.headers.accept || '').includes('text/event-stream');
+  const rawInput =
+    messages.length > 0
+      ? messages
+          .map((m) => `${String(m?.role || 'user').toUpperCase()}: ${String(m?.content || '').slice(0, 4000)}`)
+          .join('\n')
+      : String(body.prompt || req.query.q || '').trim();
+  const inputText = rawInput.slice(0, 16_000);
   const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
 
-  if (apiKey) {
-    try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-      });
-      const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        input: String(lastMsg).slice(0, 8000),
-        store: false,
-      });
-      if (interaction.output_text) {
-        res.json({
-          reply: interaction.output_text,
+  if (!apiKey) {
+    return res.status(503).json({
+      ok: false,
+      configured: false,
+      provider: 'gemini',
+      model: 'gemini-helium',
+      isFallback: true,
+      error: 'GEMINI_API_KEY not configured',
+      reply: 'GEMINI_API_KEY が未設定のためフォールバック応答を返しています。',
+    });
+  }
+
+  if (!inputText) {
+    return res.status(400).json({
+      ok: false,
+      configured: true,
+      provider: 'gemini',
+      error: 'messages or prompt is required',
+    });
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20_000);
+  const onClose = () => controller.abort();
+  req.on('close', onClose);
+
+  try {
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+
+    if (wantsStream) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+
+      try {
+        const interaction = await ai.interactions.create({
           model: 'gemini-helium',
-          configured: true,
-          isFallback: false,
+          input: inputText,
+          store: false,
+          stream: true,
         });
+        let fullText = '';
+        for await (const chunk of interaction) {
+          if (controller.signal.aborted || res.destroyed) break;
+          const delta =
+            chunk?.delta?.text ||
+            chunk?.output_text_delta ||
+            (typeof chunk?.text === 'string' ? chunk.text : '');
+          if (delta) {
+            fullText += delta;
+            res.write(`data: ${JSON.stringify({ delta, model: 'gemini-helium', provider: 'gemini' })}\n\n`);
+          }
+        }
+        clearTimeout(timer);
+        req.off('close', onClose);
+        if (!res.destroyed) {
+          res.write(`data: ${JSON.stringify({ done: true, reply: fullText, model: 'gemini-helium' })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+        }
+        return;
+      } catch {
+        clearTimeout(timer);
+        req.off('close', onClose);
+        if (!res.destroyed) {
+          res.write(`data: ${JSON.stringify({ error: 'Gemini streaming failed', ok: false })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+        }
         return;
       }
-    } catch {
-      // fall through
+    }
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: inputText,
+      store: false,
+    });
+    clearTimeout(timer);
+    req.off('close', onClose);
+
+    if (interaction.output_text) {
+      res.json({
+        ok: true,
+        reply: interaction.output_text,
+        provider: 'gemini',
+        model: 'gemini-helium',
+        configured: true,
+        isFallback: false,
+      });
+      return;
+    }
+    res.status(502).json({
+      ok: false,
+      configured: true,
+      provider: 'gemini',
+      model: 'gemini-helium',
+      isFallback: true,
+      error: 'Empty response from Gemini',
+    });
+  } catch {
+    clearTimeout(timer);
+    req.off('close', onClose);
+    if (!res.headersSent) {
+      res.status(502).json({
+        ok: false,
+        configured: true,
+        provider: 'gemini',
+        model: 'gemini-helium',
+        isFallback: true,
+        error: 'Gemini AI request failed',
+      });
     }
   }
-  res.json({
-    reply: apiKey
-      ? '現在 Gemini AI への接続が不安定なためフォールバック応答を返しています。'
-      : 'GEMINI_API_KEY が未設定のためフォールバック応答を返しています。',
-    model: 'glassium-backend-engine',
-    configured: Boolean(apiKey),
-    isFallback: true,
-  });
 });
 
 app.post('/api/ai/generate-game', async (req, res) => {
-  const { title = 'AI Neon Game', prompt = '', genre = 'auto', theme = 'Cyberpunk Neon', difficulty = 'NORMAL' } =
-    req.body || {};
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const title = String(body.title || 'AI Neon Game').trim().slice(0, 120);
+  const prompt = String(body.prompt || '').trim().slice(0, 2000);
+  const genre = String(body.genre || 'auto').trim().slice(0, 60);
+  const theme = String(body.theme || 'Cyberpunk Neon').trim().slice(0, 80);
+  const difficulty = String(body.difficulty || 'NORMAL').trim().slice(0, 40);
   const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
-  if (apiKey) {
-    try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-      });
-      const sysPrompt =
-        'You are an expert HTML5 Canvas game developer. Return ONLY a complete, self-contained, playable HTML5 document (starting with <!DOCTYPE html> and ending with </html>) containing a <canvas> game with keyboard/mouse controls, score HUD, particle effects, and 60fps requestAnimationFrame loop. Do not wrap in markdown fences.';
-      const userMsg = `Create a playable HTML5 canvas game.\nTitle: ${String(title).slice(0, 120)}\nDescription: ${String(prompt).slice(0, 2000)}\nGenre: ${String(genre).slice(0, 60)}\nVisual Theme: ${String(theme).slice(0, 80)}\nDifficulty: ${String(difficulty).slice(0, 40)}`;
-      const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        system_instruction: sysPrompt,
-        input: userMsg,
-        store: false,
-      });
-      const rawText = (interaction.output_text || '').trim();
-      const cleaned = rawText
-        .replace(/^```html\s*/i, '')
-        .replace(/^```\s*/i, '')
-        .replace(/```\s*$/i, '')
-        .trim();
-      if (cleaned.includes('<canvas') && cleaned.includes('</html>')) {
-        res.json({ status: 'ok', htmlCode: cleaned, model: 'gemini-helium' });
-        return;
-      }
-    } catch {
-      // fall through
-    }
+
+  if (!apiKey) {
+    return res.status(503).json({
+      ok: false,
+      configured: false,
+      status: 'fallback',
+      htmlCode: '',
+      error: 'GEMINI_API_KEY not configured',
+    });
   }
-  res.json({ status: 'fallback', htmlCode: '' });
+
+  try {
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+    const sysPrompt =
+      'You are an expert HTML5 Canvas game developer. Return ONLY a complete, self-contained, playable HTML5 document (starting with <!DOCTYPE html> and ending with </html>) containing a <canvas> game with keyboard/mouse controls, score HUD, particle effects, and 60fps requestAnimationFrame loop. Do not wrap in markdown fences.';
+    const userMsg = `Create a playable HTML5 canvas game.\nTitle: ${title}\nDescription: ${prompt}\nGenre: ${genre}\nVisual Theme: ${theme}\nDifficulty: ${difficulty}`;
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction: sysPrompt,
+      input: userMsg,
+      store: false,
+    });
+    const rawText = (interaction.output_text || '').trim();
+    const cleaned = rawText
+      .replace(/^```html\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/```\s*$/i, '')
+      .trim();
+    if (cleaned.includes('<canvas') && cleaned.includes('</html>') && cleaned.length <= 250_000) {
+      res.json({ ok: true, configured: true, status: 'ok', htmlCode: cleaned, model: 'gemini-helium' });
+      return;
+    }
+    res.status(502).json({ ok: false, configured: true, status: 'fallback', htmlCode: '', error: 'Generated output did not contain a valid HTML5 canvas game' });
+  } catch {
+    res.status(502).json({ ok: false, configured: true, status: 'fallback', htmlCode: '', error: 'Game generation failed' });
+  }
 });
 
 const serverLeaderboards = [
@@ -2194,26 +2429,33 @@ app.get('/api/games/artwork', async (req, res) => {
 
 app.post('/api/games/leaderboard', (req, res) => {
   const body = req.body || {};
-  if (body.player && typeof body.score === 'number') {
+  if (body.player && typeof body.score === 'number' && Number.isFinite(body.score)) {
     serverLeaderboards.unshift({
       id: String(body.id || `lb-${Date.now()}`),
       player: String(body.player).slice(0, 28),
       gameTitle: String(body.gameTitle || 'GlassiumOS Game').slice(0, 48),
       provider: String(body.provider || 'GlassiumOS').slice(0, 24),
       score: Number(body.score),
-      badge: String(body.badge || '🔥 Server Verified'),
+      badge: String(body.badge || 'Ephemeral Session'),
       timestamp: Date.now(),
     });
     serverLeaderboards.sort((a, b) => b.score - a.score);
     if (serverLeaderboards.length > 25) serverLeaderboards.length = 25;
   }
-  res.json({ status: 'ok', leaderboards: serverLeaderboards });
+  res.json({
+    status: 'ok',
+    persistent: false,
+    storage: 'memory-ephemeral',
+    notice: 'This leaderboard is non-persistent and resets on server restart. Persistent scores are stored in Firestore.',
+    leaderboards: serverLeaderboards,
+  });
 });
 
 app.get('/api/games/cloudsave', (_req, res) => {
   res.status(410).json({
     ok: false,
     deprecated: true,
+    persistent: false,
     storage: 'firestore',
     error: 'Backend in-memory cloudsave is disabled; use Firestore account sync.',
   });
@@ -2223,6 +2465,7 @@ app.post('/api/games/cloudsave', (_req, res) => {
   res.status(410).json({
     ok: false,
     deprecated: true,
+    persistent: false,
     storage: 'firestore',
     error: 'Backend in-memory cloudsave is disabled; use Firestore account sync.',
   });
@@ -2435,6 +2678,7 @@ app.get('/api/bing-image', async (req, res) => {
 // 6b. Step 2 (12 Missing Endpoints), Step 5 (g4f), Step 6 (OpenRouter) & JSON 404
 // ============================================================================
 registerExtraRoutes(app, { getServerOrigin });
+registerMusicV6Routes(app);
 registerAiFallbackRoutes(app);
 
 // Unknown /api/* routes return consistent JSON 404 (Step 1)
@@ -2889,6 +3133,13 @@ server.on('request', (req, res) => {
 });
 
 server.on('upgrade', (req, socket, head) => {
+  socket.on('error', () => {
+    try {
+      socket.destroy();
+    } catch {
+      // ignore
+    }
+  });
   try {
     let pathname = '';
     try {
@@ -2904,7 +3155,7 @@ server.on('upgrade', (req, socket, head) => {
       pathname === '/ws/connect/' ||
       pathname === '/api/ws/connect'
     ) {
-      // Step 3: Validate Origin header on browser WebSocket upgrades
+      // Validate Origin header on browser WebSocket upgrades
       const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
       if (origin && !isOriginAllowed(origin)) {
         const serverHost = String(req.headers.host || '').toLowerCase();
@@ -2934,7 +3185,11 @@ server.on('upgrade', (req, socket, head) => {
       socket.end();
     }
   } catch {
-    socket.destroy();
+    try {
+      socket.destroy();
+    } catch {
+      // ignore
+    }
   }
 });
 
